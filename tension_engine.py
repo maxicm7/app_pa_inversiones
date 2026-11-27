@@ -70,8 +70,9 @@ DEFAULT_CFG = {
     'episode_gap': 20,
 }
 
+THESIS_SYSTEM = ['^GSPC', '^GDAXI', 'EEM', 'TLT', 'GLD', 'DX-Y.NYB']     # artículos 1 a 3
 MARKET_SYSTEMS = {
-    "Global de la tesis (6 activos, desde 2003)": ['^GSPC', '^GDAXI', 'EEM', 'TLT', 'GLD', 'DX-Y.NYB'],
+    "Global de la tesis (6 activos)": THESIS_SYSTEM,
     "Global ampliado (8 activos)": ['^GSPC', '^GDAXI', '^N225', 'EEM', 'HYG', 'TLT', 'GLD', 'DX-Y.NYB'],
     "Argentina en USD + global (desde 2011)": ['ARGT', 'GGAL', 'YPF', '^GSPC', 'EEM', 'TLT', 'GLD'],
 }
@@ -542,10 +543,12 @@ def clasificar_fase(lr_p, kupiec_p, h_pct, identificado=True, n_inf=None,
 #  PIPELINE
 # ═══════════════════════════════════════════════════════════════════════════
 
-def run_tension_model(prices, cfg=None, compute_phase=True):
+def run_tension_model(prices, cfg=None, compute_phase=True, analysis_start=None):
     """
     Corre toda la cadena sobre un DataFrame de precios (columnas = activos). Necesita al
     menos gumbel_window + 250 días hábiles; para la especificación expansiva conviene 10 años.
+    analysis_start: fecha desde la que se suma la verosimilitud (lo anterior es historia previa,
+    como en el artículo 1). Si es None, se usa todo desde el día gumbel_window.
     """
     cfg = {**DEFAULT_CFG, **(cfg or {})}
     prices = clean_prices(prices)
@@ -567,6 +570,8 @@ def run_tension_model(prices, cfg=None, compute_phase=True):
     H = (prop >= cfg['kappa'] - 1e-12).astype(int)
     Qs, active = recursive_Qstress(Z, H, Q_bar, cfg['min_obs_qs'], cfg['shrink_c'])
     t_start = max(int(cfg['gumbel_window']), 1)
+    if analysis_start is not None:
+        t_start = max(int(R.index.searchsorted(pd.Timestamp(analysis_start))), 1)
 
     lr = likelihood_ratio_test(Z, H, Q_bar, Qs, active, t_start)
     p_h = lr['params_unrestricted']
@@ -809,36 +814,211 @@ def risk_contrib(w, C):
     return w * (C @ w) / pv if pv > 0 else np.zeros_like(w)
 
 
-def portfolio_risk_table(w, covs, confidence=0.99, capital=None):
+def ewma_standardize(x, lam=0.94, init=60):
+    """x_t / σ_t con σ²_t = λσ²_{t−1} + (1−λ)x²_{t−1} (RiskMetrics, solo información pasada)."""
+    X = np.asarray(x, dtype=float)
+    one = X.ndim == 1
+    X = X[:, None] if one else X
+    T = len(X)
+    s2 = np.empty_like(X)
+    s2[0] = np.nanvar(X[:min(init, T)], axis=0) + 1e-20
+    for t in range(1, T):
+        s2[t] = lam * s2[t - 1] + (1 - lam) * X[t - 1] ** 2
+    Z = X / np.sqrt(np.clip(s2, 1e-20, None))
+    return Z[:, 0] if one else Z
+
+
+VAR_METHODS = {'fhs': 'Histórica filtrada', 't': 't de Student', 'normal': 'Normal'}
+
+
+def var_quantiles(port, confidence=0.99, method='fhs'):
+    """
+    Cuantil q y déficit esperado e (en unidades de σ) para VaR = q·σ y ES = e·σ.
+    · 'fhs': simulación histórica filtrada (Barone-Adesi et al., 1999); cuantil empírico de los
+      rendimientos de la cartera divididos por su volatilidad EWMA. Necesita ≥ 500 días.
+    · 't': t de Student estandarizada con ν por momentos de la curtosis de esos residuos.
+    · 'normal': la del artículo 1, que al 99 % tuvo 42 violaciones contra 20 esperadas.
+    Devuelve (q, e, etiqueta).
+    """
+    a = 1 - confidence
+    p = np.asarray(port, dtype=float)
+    p = p[np.isfinite(p)]
+    zn = norm.ppf(confidence)
+    if method == 'normal' or len(p) < 250:
+        return zn, norm.pdf(zn) / a, VAR_METHODS['normal']
+    z = ewma_standardize(p)[60:]
+    z = z[np.isfinite(z)]
+    z = z / z.std()
+    if method == 'fhs' and len(z) >= 500:
+        q = -np.quantile(z, a)
+        tail = z[z <= -q]
+        return float(q), float(-tail.mean()) if len(tail) else float(q), VAR_METHODS['fhs']
+    from scipy.stats import t as student_t
+    k = float(pd.Series(z).kurt())
+    nu = float(np.clip(4 + 6 / k, 3.0, 30.0)) if k > 0.2 else 30.0
+    sc = np.sqrt((nu - 2) / nu)
+    x = student_t.ppf(confidence, nu)
+    es = student_t.pdf(x, nu) / a * (nu + x ** 2) / (nu - 1)
+    return float(x * sc), float(es * sc), f"t de Student (ν = {nu:.1f})"
+
+
+def portfolio_risk_table(w, covs, confidence=0.99, capital=None, quantiles=None):
+    """quantiles = (q, e, etiqueta) de var_quantiles; si es None, normal."""
     w = np.asarray(w, dtype=float)
-    z = norm.ppf(confidence)
+    if quantiles is None:
+        zn = norm.ppf(confidence)
+        quantiles = (zn, norm.pdf(zn) / (1 - confidence), VAR_METHODS['normal'])
+    q, e, _ = quantiles
     rows = []
     for name, C in covs.items():
         sd = np.sqrt(np.clip(np.diag(C), 0, None))
         sp = float(np.sqrt(max(w @ C @ w, 0)))
         rc = risk_contrib(w, C)
-        row = {'Escenario': name, 'Vol. anual': sp * np.sqrt(TD), 'VaR 1 día': z * sp,
+        row = {'Escenario': name, 'Vol. anual': sp * np.sqrt(TD), 'VaR 1 día': q * sp, 'ES 1 día': e * sp,
                'Ratio de diversificación': float(w @ sd) / sp if sp > 0 else np.nan,
                'N efectivo de riesgo': 1 / float(np.sum(rc ** 2)) if np.sum(rc ** 2) > 0 else np.nan}
         if capital:
-            row['VaR 1 día ($)'] = z * sp * capital
+            row['VaR 1 día ($)'] = q * sp * capital
+            row['ES 1 día ($)'] = e * sp * capital
         rows.append(row)
     return pd.DataFrame(rows).set_index('Escenario')
 
 
-def hedge_table(C_calm, C_stress, assets, clases, umbral=0.15):
-    """Pares riesgo–refugio: correlación en calma y en tensión. Cobertura que falla = sube y pasa a positiva."""
+def episode_corr_change(Z, H, gap=20, window=20, B=999, seed=20261111):
+    """
+    Contraste sin modelo del artículo 2 (entrada 8c): para cada inicio de episodio, correlación de
+    los rendimientos estandarizados en los `window` días posteriores menos la de los `window`
+    anteriores; promedio entre episodios e intervalo de 95 % remuestreando episodios.
+    Z: DataFrame estandarizado; H: Series del indicador (se alinea con ffill).
+    """
+    Ha = H.reindex(Z.index).ffill().fillna(0).astype(int).values
+    X = Z.values
+    T = len(X)
+    D = []
+    for s, _ in tension_episodes(Ha, gap):
+        if s - window < 0 or s + 1 + window > T:
+            continue
+        with np.errstate(invalid='ignore', divide='ignore'):
+            D.append(np.corrcoef(X[s + 1:s + 1 + window].T) - np.corrcoef(X[s - window:s].T))
+    if len(D) < 3:
+        return None
+    D = np.array(D)
+    rng = np.random.default_rng(seed)
+    bs = np.array([np.nanmean(D[rng.integers(0, len(D), len(D))], axis=0) for _ in range(B)])
+    return {'media': np.nanmean(D, axis=0), 'inf': np.nanpercentile(bs, 2.5, axis=0),
+            'sup': np.nanpercentile(bs, 97.5, axis=0), 'n': len(D), 'activos': list(Z.columns)}
+
+
+def hedge_table(C_calm, C_stress, assets, clases, ep=None):
+    """
+    Pares riesgo–refugio. La correlación en calma y en tensión es descriptiva; el diagnóstico solo
+    afirma un cambio si el intervalo del contraste por episodios excluye el cero (en el artículo 2
+    ningún par riesgo–refugio tuvo signo definido con 21 episodios).
+    """
     rows = []
     cc, cs = _to_corr(C_calm), _to_corr(C_stress)
     for i, a in enumerate(assets):
         for j, b in enumerate(assets):
             if clases.get(a) == 'riesgo' and clases.get(b) == 'refugio':
-                d = cs[i, j] - cc[i, j]
-                rows.append({'Activo de riesgo': a, 'Refugio': b, 'Corr. en calma': cc[i, j],
-                             'Corr. en tensión': cs[i, j], 'Cambio': d,
-                             'Diagnóstico': ('❌ deja de cubrir' if d > umbral and cs[i, j] > 0.2 else
-                                             '✅ cubre más' if d < -umbral else '≈ sin cambio')})
+                r = {'Activo de riesgo': a, 'Refugio': b, 'Corr. en calma': cc[i, j],
+                     'Corr. en tensión': cs[i, j], 'Diferencia (descriptiva)': cs[i, j] - cc[i, j]}
+                if ep is not None and a in ep['activos'] and b in ep['activos']:
+                    ia, ib = ep['activos'].index(a), ep['activos'].index(b)
+                    m, lo, hi = ep['media'][ia, ib], ep['inf'][ia, ib], ep['sup'][ia, ib]
+                    r.update({'Cambio por episodios': m, 'IC 95 % inf.': lo, 'IC 95 % sup.': hi,
+                              'Diagnóstico': ('❌ deja de cubrir (signo definido)' if lo > 0 else
+                                              '✅ cubre más (signo definido)' if hi < 0 else
+                                              '≈ sin evidencia de cambio')})
+                else:
+                    r['Diagnóstico'] = '≈ sin contraste (pocos episodios)'
+                rows.append(r)
     return pd.DataFrame(rows)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  VIX: EL COMPONENTE QUE SÍ ANTICIPA (artículo 3)
+# ═══════════════════════════════════════════════════════════════════════════
+
+def drawdown_events(price, look=250, thr=0.10, sep=60, cap=250):
+    """Artículo 3, entrada 4: caída de 10 % desde el máximo de 250 días; dura hasta recuperarlo."""
+    p = np.asarray(price, dtype=float)
+    n, ev, t = len(p), [], look
+    while t < n:
+        mx = np.nanmax(p[t - look:t])
+        if np.isfinite(p[t]) and p[t] <= (1 - thr) * mx:
+            s, e = t, t
+            while e + 1 < n and e - s < cap and not (p[e + 1] >= mx):
+                e += 1
+            ev.append((s, e))
+            t = max(e + 1, s + sep)
+        else:
+            t += 1
+    return ev
+
+
+def event_labels(n, events, h, rec=20):
+    """Artículo 3, entrada 5: Y = 1 si un evento empieza en (t, t+h]; NaN dentro del evento y en la recuperación."""
+    Y = np.zeros(n)
+    excl = np.zeros(n, dtype=bool)
+    for s, e in events:
+        Y[max(0, s - h):s] = 1.0
+        excl[s:min(n, e + rec + 1)] = True
+    Y[excl] = np.nan
+    if h > 0:
+        Y[max(0, n - h):] = np.nan
+    return Y
+
+
+def auc_score(y, s):
+    from scipy.stats import rankdata
+    y, s = np.asarray(y, dtype=float), np.asarray(s, dtype=float)
+    m = np.isfinite(y) & np.isfinite(s)
+    y, s = y[m], s[m]
+    n1, n0 = int((y == 1).sum()), int((y == 0).sum())
+    if n1 == 0 or n0 == 0:
+        return np.nan
+    r = rankdata(s)
+    return float((r[y == 1].sum() - n1 * (n1 + 1) / 2) / (n1 * n0))
+
+
+VIX_TRAMOS = [(0.0, 0.50), (0.50, 0.75), (0.75, 0.90), (0.90, 0.95), (0.95, 1.0001)]
+
+
+def vix_gauge(vix, spx, h=20, min_hist=250):
+    """
+    Percentil del VIX con su historia hasta el día anterior y frecuencia histórica de que empiece una
+    caída de 10 % del S&P 500 en los h días siguientes, por tramo de percentil. Es una tabla de
+    frecuencias dentro de la muestra (descriptiva), no un modelo calibrado.
+    """
+    df = pd.concat([vix.rename('vix'), spx.rename('spx')], axis=1).dropna()
+    v = df['vix']
+    hist = v.shift(1)
+    pct = pd.Series([np.nan] * len(v), index=v.index)
+    vals = v.values
+    hv = hist.values
+    srt = []
+    import bisect
+    for i in range(1, len(v)):
+        bisect.insort(srt, hv[i])
+        if len(srt) >= min_hist:
+            pct.iloc[i] = bisect.bisect_right(srt, vals[i]) / len(srt)
+    ev = drawdown_events(df['spx'].values)
+    Y = event_labels(len(df), ev, h)
+    rows = []
+    for lo, hi in VIX_TRAMOS:
+        m = (pct.values >= lo) & (pct.values < hi) & np.isfinite(Y)
+        rows.append({'Tramo del percentil del VIX': f"{lo:.0%}–{min(hi, 1):.0%}", 'Días': int(m.sum()),
+                     f'Días con una caída en {h} días': int(np.nansum(Y[m])),
+                     'Frecuencia': float(np.nanmean(Y[m])) if m.sum() >= 30 else np.nan})
+    tab = pd.DataFrame(rows)
+    p_now = float(pct.iloc[-1])
+    k = next(i for i, (lo, hi) in enumerate(VIX_TRAMOS) if lo <= p_now < hi) if np.isfinite(p_now) else None
+    in_event = bool(ev and ev[-1][1] >= len(df) - 1)
+    return {'fecha': v.index[-1], 'vix': float(v.iloc[-1]), 'percentil': p_now, 'tabla': tab,
+            'tramo_actual': k, 'frecuencia_actual': float(tab['Frecuencia'].iloc[k]) if k is not None else np.nan,
+            'frecuencia_base': float(np.nanmean(Y)), 'auc': auc_score(Y, pct.values), 'h': h,
+            'n_eventos': len(ev), 'caida_en_curso': in_event, 'serie': pd.DataFrame({'VIX': v, 'Percentil': pct}),
+            'eventos': [(df.index[s], df.index[e]) for s, e in ev]}
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -906,12 +1086,19 @@ def recommendations(snap, risk_tab, rc_calm, rc_stress, weights, assets, hedges=
         bad = hedges[hedges['Diagnóstico'].str.startswith('❌')]
         for _, r in bad.iterrows():
             out.append(('media', f"{r['Refugio']} deja de cubrir a {r['Activo de riesgo']}",
-                        f"La correlación pasa de {r['Corr. en calma']:+.2f} en calma a {r['Corr. en tensión']:+.2f} "
-                        "en tensión."))
+                        f"Alrededor de los episodios su correlación sube {r['Cambio por episodios']:+.2f} (IC 95 % "
+                        f"{r['IC 95 % inf.']:+.2f} a {r['IC 95 % sup.']:+.2f}); en promedio pasa de "
+                        f"{r['Corr. en calma']:+.2f} en calma a {r['Corr. en tensión']:+.2f} en tensión."))
         good = hedges[hedges['Diagnóstico'].str.startswith('✅')]
         if len(good):
             pares = ", ".join(f"{r['Refugio']} frente a {r['Activo de riesgo']}" for _, r in good.head(4).iterrows())
             out.append(('info', 'Coberturas que funcionan', f"Se vuelven más negativas en tensión: {pares}."))
+        if not len(bad) and not len(good):
+            sube = int((hedges['Diferencia (descriptiva)'] > 0.15).sum())
+            out.append(('info', 'Coberturas sin cambio demostrable',
+                        "Ningún par riesgo–refugio cambia su correlación con signo definido alrededor de los episodios "
+                        "(lo mismo que en el artículo 2)" + (f"; {sube} pares suben más de 0,15 en la comparación "
+                                                             "descriptiva, a vigilar." if sube else ".")))
     return out
 
 
@@ -990,8 +1177,14 @@ def stress_robust_weights(mu, cov_calm, cov_stress, p_stress=0.3, objective='min
 #  CONTEXTO PARA LA IA
 # ═══════════════════════════════════════════════════════════════════════════
 
-def ai_context(snap, risk_tab=None, recs=None, sistema=None):
-    L = ["TENSIÓN DE MERCADO (modelo DCC-H de la tesis del asesor):",
+def ai_context(snap, risk_tab=None, recs=None, sistema=None, vix=None):
+    L = []
+    if vix is not None:
+        L += ["ANTICIPACIÓN (VIX, el componente que sí anticipó en el artículo 3):",
+              f"- VIX {vix['vix']:.1f}, percentil {vix['percentil']:.0%} de su historia; frecuencia histórica de que "
+              f"empiece una caída de 10 % del S&P 500 en {vix['h']} días con el VIX en este tramo: "
+              f"{vix['frecuencia_actual']:.1%} (base {vix['frecuencia_base']:.1%})", ""]
+    L += ["DIAGNÓSTICO DE TENSIÓN (modelo DCC-H de la tesis del asesor):",
          f"- Sistema medido: {', '.join(sistema) if sistema else 'cartera'}",
          f"- Fecha: {pd.Timestamp(snap['fecha']):%Y-%m-%d} · Estado: {snap['estado']}",
          f"- Activos en tensión hoy: {', '.join(snap['activos_en_tension_hoy']) or 'ninguno'} "
@@ -1005,9 +1198,10 @@ def ai_context(snap, risk_tab=None, recs=None, sistema=None):
          f"{snap['vida_media_calma']:.0f} días hábiles",
          "- Limitación: el indicador NO sirvió como alerta temprana de episodios (artículo 3); describe el presente."]
     if risk_tab is not None:
-        L.append("RIESGO DE LA CARTERA POR ESCENARIO (vol. anual / VaR 1 día):")
+        L.append("RIESGO DE LA CARTERA POR ESCENARIO (vol. anual / VaR 1 día / ES 1 día):")
         for n, r in risk_tab.iterrows():
-            L.append(f"- {n}: {r['Vol. anual']:.1%} / {r['VaR 1 día']:.2%} · ratio de diversificación "
+            L.append(f"- {n}: {r['Vol. anual']:.1%} / {r['VaR 1 día']:.2%} / {r.get('ES 1 día', np.nan):.2%} · "
+                     f"ratio de diversificación "
                      f"{r['Ratio de diversificación']:.2f}")
     if recs:
         L.append("RECOMENDACIONES DEL MOTOR DE REGLAS:")
