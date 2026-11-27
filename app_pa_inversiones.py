@@ -14,6 +14,10 @@ Cambios de v3 (módulo de tensión de mercado, basado en la tesis DCC-H):
     recomendación explícitas; backtest de reducción de exposición después de la
     tensión; pesos robustos a la tensión; narrativa con IA.
   • El informe IA y el chat incorporan el diagnóstico de tensión cuando está calculado.
+  • v3.1 (alineada con los artículos 1 a 3): VaR y ES con cola histórica filtrada o t de Student
+    (el VaR normal al 99 % falló en el artículo 1); coberturas con el contraste por episodios del
+    artículo 2 y diagnóstico solo con signo definido; panel VIX como componente anticipatorio
+    (artículo 3), separado del diagnóstico DCC-H; modo réplica del artículo 1.
   • Requiere tension_engine.py en la misma carpeta (no necesita librerías nuevas).
 
 Cambios de v2 respecto de v1:
@@ -1998,12 +2002,12 @@ def tension_cfg_ui(prefix, n_assets=None):
 
 
 @st.cache_data(ttl=3600, show_spinner=False, max_entries=8)
-def run_tension(tickers, start, end, mode, use_iol, cfg_items):
+def run_tension(tickers, start, end, mode, use_iol, cfg_items, analysis_start=None):
     prices, missing, _ = fetch_prices(tuple(tickers), start, end, mode, use_iol)
     if prices is None:
         return {"error": f"No hay datos suficientes. Sin datos: {', '.join(missing) or '—'}"}
     try:
-        res = TE.run_tension_model(prices, dict(cfg_items))
+        res = TE.run_tension_model(prices, dict(cfg_items), analysis_start=analysis_start)
     except Exception as e:
         return {"error": f"{type(e).__name__}: {e}"}
     res["missing"] = missing
@@ -2132,14 +2136,96 @@ def render_tension_overview(res, compact=False):
     return snap
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def run_vix(end, h=20):
+    prices, missing, _ = fetch_prices(("^VIX", "^GSPC"), date(1990, 1, 1), end, "USA", False)
+    if prices is None or "^VIX" not in prices or "^GSPC" not in prices:
+        return {"error": "No se pudo descargar el VIX o el S&P 500."}
+    try:
+        return TE.vix_gauge(prices["^VIX"], prices["^GSPC"], h=h)
+    except Exception as e:
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
+def render_vix_panel():
+    """Anticipación: el VIX, que en el artículo 3 sí anticipó los episodios (AUC 0,86 a 5 días)."""
+    st.subheader("🔭 ¿Puede empezar un episodio? · VIX")
+    with st.spinner("Descargando el VIX..."):
+        g = run_vix(date.today())
+    if "error" in g:
+        st.warning(g["error"])
+        return None
+    k = st.columns(4)
+    k[0].metric("VIX", f"{g['vix']:.1f}", help=f"Cierre del {g['fecha']:%d/%m/%Y}")
+    k[1].metric("Percentil histórico", fmt_num(g["percentil"], "{:.0%}"),
+                help="Respecto de toda la historia desde 1990 hasta el día anterior.")
+    k[2].metric(f"Frecuencia histórica de caída ≥10 % en {g['h']} días", fmt_num(g["frecuencia_actual"], "{:.1%}"),
+                f"base {g['frecuencia_base']:.1%}", delta_color="off",
+                help="Proporción de los días con el VIX en este tramo después de los cuales empezó una caída de 10 % "
+                     "del S&P 500 desde su máximo de un año.")
+    k[3].metric("AUC del VIX en esta muestra", fmt_num(g["auc"], "{:.2f}"),
+                help="0,5 = sin información; 1 = ordena perfectamente. En el artículo 3, 0,86 a 5 días frente al CISS.")
+    if g["caida_en_curso"]:
+        st.caption("⚠️ El S&P 500 está hoy dentro de una caída de 10 %: la tabla describe el inicio de caídas nuevas.")
+    with st.expander("Frecuencia por tramo del VIX"):
+        st.dataframe(g["tabla"].style.format({"Frecuencia": "{:.1%}"}, na_rep="pocos días"), hide_index=True, **W)
+        st.caption(f"{g['n_eventos']} caídas del S&P 500 desde 1990 (regla del artículo 3: 10 % por debajo del máximo de "
+                   "250 días). Se excluyen los días dentro de cada caída y los 20 posteriores. Es una tabla de "
+                   "frecuencias dentro de la muestra, no una probabilidad calibrada.")
+    return g
+
+
+def render_replica():
+    """Modo réplica del artículo 1: misma muestra, misma especificación, tabla paper frente a app."""
+    st.markdown("**🔁 Modo réplica del artículo 1** · seis activos, historia previa desde enero de 2005, ventana "
+                "del 2/1/2008 al 23/9/2026, α = 0,95, κ = 0,30, bloques de 5 días, mínimo de 10 días de estrés.")
+    tks = TE.THESIS_SYSTEM
+    cfg = {**{k: TE.DEFAULT_CFG[k] for k in TE.DEFAULT_CFG}, "var_confidence": 0.99}
+    if st.button("▶️ Replicar", type="primary", key="rep_run"):
+        st.session_state.rep_on = True
+    if not st.session_state.get("rep_on"):
+        return
+    with st.spinner("Estimando con la muestra del artículo..."):
+        res = run_tension(tuple(tks), date(2005, 1, 1), date(2026, 9, 23), "USA", False,
+                          tuple(sorted(cfg.items())), "2008-01-02")
+    if "error" in res:
+        st.error(res["error"])
+        return
+    t0 = res["t_start"]
+    H = res["H"].values[t0:]
+    lr = res["lr"]
+    a, b, om = res["params_h"][:3]
+    paper = {"a": 0.0198, "b": 0.9707, "ω": 0.083, "LR": 28.40, "Días de tensión en la ventana": 89,
+             "% de días de tensión": 1.84, "Días informativos": 89, "Observaciones en la ventana": 4836}
+    app_v = {"a": a, "b": b, "ω": om, "LR": lr.get("lr", np.nan), "Días de tensión en la ventana": int(H.sum()),
+             "% de días de tensión": 100 * H.mean(), "Días informativos": lr["n_informativos"],
+             "Observaciones en la ventana": len(H)}
+    tab = pd.DataFrame({"Artículo 1": paper, "App": app_v})
+    tab["Diferencia"] = tab["App"] - tab["Artículo 1"]
+    st.dataframe(tab.style.format("{:.4f}", subset=pd.IndexSlice[["a", "b", "ω"], :])
+                 .format("{:.2f}", subset=pd.IndexSlice[["LR", "% de días de tensión"], :])
+                 .format("{:.0f}", subset=pd.IndexSlice[["Días de tensión en la ventana", "Días informativos",
+                                                          "Observaciones en la ventana"], :]), **W)
+    st.caption("El artículo usa una muestra congelada el 30/9/2026; Yahoo corrige precios y feriados de vez en cuando, "
+               "así que puede haber diferencias chicas. Diferencias grandes indican un problema de datos o de código. "
+               "Los bootstraps del artículo (valor p 0,005) se corren en la app de la tesis, no acá.")
+    render_tension_overview(res)
+
+
 def page_tension_monitor():
     st.title("🌡️ Termómetro de Tensión de Mercado")
-    st.caption("Modelo DCC-GARCH homeostático (DCC-H) de la tesis doctoral del asesor: valores extremos "
-               "(Gumbel) por activo, tensión sistémica cuando varios activos superan su umbral el mismo día y "
-               "salto de las correlaciones hacia la estructura de estrés.")
+    st.caption("Dos preguntas distintas. El VIX responde si puede empezar un episodio (anticipa, artículo 3). El "
+               "modelo DCC-H de la tesis responde si estamos en tensión y cómo quedan las correlaciones después "
+               "(diagnostica, artículos 1 y 2).")
     if not TENSION_OK:
         st.error("Falta tension_engine.py en la carpeta de la app.")
         return
+    if st.toggle("🔁 Modo réplica del artículo 1", False, key="tm_rep"):
+        render_replica()
+        return
+    vix = render_vix_panel()
+    st.markdown("---")
+    st.subheader("🌡️ ¿Estamos en tensión? · DCC-H")
     c1, c2, c3 = st.columns([1.4, 1.6, 0.8])
     opts = list(TE.MARKET_SYSTEMS) + ["Personalizado"]
     sist = c1.selectbox("Sistema de activos", opts, key="tm_sys")
@@ -2149,7 +2235,7 @@ def page_tension_monitor():
     else:
         tks = TE.MARKET_SYSTEMS[sist]
         c2.caption(" · ".join(tks))
-    start = c3.date_input("Historia desde", date(2003, 1, 1), min_value=date(1990, 1, 1), key="tm_start")
+    start = c3.date_input("Historia desde", date(2005, 1, 1), min_value=date(1990, 1, 1), key="tm_start")
     cfg = tension_cfg_ui("tm", len(tks))
     key = (tuple(tks), str(start), tuple(sorted(cfg.items())))
     if st.button("🌡️ Medir tensión", type="primary", key="tm_run"):
@@ -2164,7 +2250,7 @@ def page_tension_monitor():
         st.error(res["error"])
         return
     snap = render_tension_overview(res)
-    st.session_state.tension_ai_ctx = TE.ai_context(snap, sistema=res["tickers"])
+    st.session_state.tension_ai_ctx = TE.ai_context(snap, sistema=res["tickers"], vix=vix)
     st.info("Para ver qué significa para una cartera concreta, andá a 📊 Dashboard → 🌡️ Tensión.")
 
 
@@ -2207,6 +2293,9 @@ def section_tension(ctx, portfolios):
     if "error" in res:
         st.error(res["error"])
         return
+    vix = render_vix_panel()
+    st.markdown("---")
+    st.subheader("🌡️ ¿Estamos en tensión? · DCC-H")
     snap = render_tension_overview(res, compact=not own)
 
     # --------------------------------------------------------------- cartera
@@ -2235,15 +2324,22 @@ def section_tension(ctx, portfolios):
                    "la de toda la muestra. Ampliá la historia o usá activos con más años de datos.")
     st.caption(f"Escenarios construidos con {fuente}.")
 
-    cap = st.number_input("Capital de la cartera", 0.0, 1e12, 1_000_000.0, 50_000.0, key="tz_cap")
+    d1, d2 = st.columns(2)
+    cap = d1.number_input("Capital de la cartera", 0.0, 1e12, 1_000_000.0, 50_000.0, key="tz_cap")
+    met = d2.selectbox("Cola del VaR", ["Histórica filtrada (recomendado)", "t de Student", "Normal (como el artículo 1)"],
+                       key="tz_varm", help="En el artículo 1 el VaR normal al 99 % tuvo 42 violaciones contra 20 "
+                                           "esperadas con los dos modelos: el problema era el cuantil, no la correlación.")
     conf = res["cfg"]["var_confidence"]
-    rt = TE.portfolio_risk_table(w, covs, conf, capital=cap or None)
-    fmt = {"Vol. anual": "{:.1%}", "VaR 1 día": "{:.2%}", "Ratio de diversificación": "{:.2f}",
-           "N efectivo de riesgo": "{:.1f}", "VaR 1 día ($)": "{:,.0f}"}
+    port_hist = rets_s.values @ w
+    qs = TE.var_quantiles(port_hist, conf, {"H": "fhs", "t": "t"}.get(met[0], "normal"))
+    rt = TE.portfolio_risk_table(w, covs, conf, capital=cap or None, quantiles=qs)
+    fmt = {"Vol. anual": "{:.1%}", "VaR 1 día": "{:.2%}", "ES 1 día": "{:.2%}", "Ratio de diversificación": "{:.2f}",
+           "N efectivo de riesgo": "{:.1f}", "VaR 1 día ($)": "{:,.0f}", "ES 1 día ($)": "{:,.0f}"}
     st.dataframe(rt.style.format(fmt), **W)
-    st.caption(f"VaR paramétrico normal al {conf:.0%}. Ratio de diversificación = Σ wᵢσᵢ / σ_cartera (1 = sin "
-               "diversificación). Las monedas no se convierten: con activos en ARS y USD, el riesgo está en la "
-               "moneda de cada activo.")
+    st.caption(f"VaR y déficit esperado (ES) de un día al {conf:.0%} con cola {qs[2]}: VaR = {qs[0]:.2f}·σ y ES = "
+               f"{qs[1]:.2f}·σ (la normal da {normal_dist.ppf(conf):.2f}·σ). Ratio de diversificación = Σ wᵢσᵢ / σ "
+               "(1 = sin diversificación). Las monedas no se convierten: con activos en ARS y USD, el riesgo está en "
+               "la moneda de cada activo.")
 
     C_calm = covs["Calma"]
     C_st = covs["Estrés (correlación y vol de tensión)"]
@@ -2261,10 +2357,21 @@ def section_tension(ctx, portfolios):
         refugios = st.multiselect("Activos refugio de la cartera", assets, ref_default, key="tz_ref",
                                   help="Se usan para revisar si las coberturas siguen cubriendo en tensión.")
         clases = {t: ("refugio" if t in refugios else "riesgo") for t in assets}
-        hd = TE.hedge_table(C_calm, C_st, assets, clases)
+        Zp = (res["z"][assets] if own else
+              pd.DataFrame(TE.ewma_standardize(rets_s.values), index=rets_s.index, columns=assets))
+        ep = TE.episode_corr_change(Zp, res["H"], res["cfg"]["episode_gap"])
+        hd = TE.hedge_table(C_calm, C_st, assets, clases, ep)
         if len(hd):
             st.dataframe(hd.style.format({"Corr. en calma": "{:+.2f}", "Corr. en tensión": "{:+.2f}",
-                                          "Cambio": "{:+.2f}"}), hide_index=True, **W)
+                                          "Diferencia (descriptiva)": "{:+.2f}", "Cambio por episodios": "{:+.3f}",
+                                          "IC 95 % inf.": "{:+.3f}", "IC 95 % sup.": "{:+.3f}"}, na_rep="—"),
+                         hide_index=True, **W)
+            st.caption((f"Contraste sin modelo del artículo 2 con {ep['n']} episodios: correlación de los rendimientos "
+                        "estandarizados en los 20 días posteriores al inicio menos la de los 20 anteriores, con "
+                        "intervalo de 95 % por remuestreo de episodios. " if ep else
+                        "Hay menos de 3 episodios con 20 días antes y después: no hay contraste. ") +
+                       "Solo se afirma un cambio si el intervalo excluye el cero; la diferencia calma/tensión es "
+                       "descriptiva. En el artículo 2 ningún par riesgo–refugio tuvo signo definido.")
         else:
             st.info("Marcá al menos un refugio y un activo de riesgo para revisar las coberturas.")
 
@@ -2274,7 +2381,7 @@ def section_tension(ctx, portfolios):
         _rec_box(lvl, t, x)
     st.caption("Reglas fijas del motor (ver tension_engine.recommendations). No son asesoramiento personalizado "
                "hasta que se combinan con el perfil y el horizonte del cliente.")
-    st.session_state.tension_ai_ctx = TE.ai_context(snap, rt, recs, res["tickers"])
+    st.session_state.tension_ai_ctx = TE.ai_context(snap, rt, recs, res["tickers"], vix=vix)
 
     # --------------------------------------------------------------- regla de exposición
     with st.expander("🧪 Backtest: reducir exposición después de la tensión", expanded=False):
